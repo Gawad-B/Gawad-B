@@ -313,12 +313,12 @@ def fallback_avatar():
 
 
 def bust_mask(x: float, y: float) -> float:
-    """Soft head-and-shoulders mask in unit coords (1 = subject, 0 = studio background)."""
-    head = math.hypot((x - 0.535) / 0.27, (y - 0.42) / 0.33)
+    """Head-and-shoulders mask in unit coords: 1 = core of the subject, ramping to 0 just outside it."""
+    head = math.hypot((x - 0.53) / 0.23, (y - 0.40) / 0.30)
     # shoulders and hoodie: start under the chin and widen to the full frame width at the bottom
-    body = abs(x - 0.5) / (0.24 + max(0.0, y - 0.62) * 1.5) if y > 0.62 else 9.0
+    body = abs(x - 0.5) / (0.17 + max(0.0, y - 0.64) * 2.4) if y > 0.64 else 9.0
     d = min(head, body)
-    return 1.0 if d < 0.9 else max(0.0, (1.1 - d) / 0.2)
+    return 1.0 if d < 0.6 else max(0.0, (1.15 - d) / 0.55)
 
 
 def mix(a, b, t: float):
@@ -330,26 +330,47 @@ def hex_rgb(h: str):
 
 
 def portrait_colors(av):
-    """AV x AV list of (r, g, b) cells: navy-ramp subject over grey studio background, soft-edged."""
+    """AV x AV list of (r, g, b, alpha) cells for the subject only; alpha 0 marks background (not drawn).
+
+    A cell is subject when it sits in the core of bust_mask, or when it differs clearly from the studio grey
+    and lies within reach of the mask. Colours are the navy ramp; the transition band gets partial alpha.
+    """
     gray, soft, bg = av["gray"], av["soft"], av["bg"]
     n = len(gray)
     pal = PALETTE["dark"]  # the photo looks the same in both modes
     stops = [hex_rgb(pal["empty"])] + [hex_rgb(c) for c in pal["ramp"]]
-    mask = [[bust_mask((c + 0.5) / n, (r + 0.5) / n) for c in range(n)] for r in range(n)]
-    inside = sorted(gray[r][c] for r in range(n) for c in range(n) if mask[r][c] > 0.5) or [0, 255]
+    bg_l = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+    alpha = []
+    for r in range(n):
+        row = []
+        for c in range(n):
+            m = bust_mask((c + 0.5) / n, (r + 0.5) / n)
+            unlike = min(1.0, max(0.0, (abs(soft[r][c] - bg_l) - 6) / 8))  # 0 = grey, 1 = clearly not grey
+            row.append(max(min(1.0, max(0.0, m - 0.5) * 3), unlike * min(1.0, m * 3)))
+        alpha.append(row)
+    # one 3x3 majority pass on the subject mask removes single stray cells and single holes
+    sub = [[a >= 0.5 for a in row] for row in alpha]
+    for r in range(n):
+        for c in range(n):
+            votes = sum(sub[rr][cc] for rr in range(max(0, r - 1), min(n, r + 2))
+                        for cc in range(max(0, c - 1), min(n, c + 2)))
+            keep = votes >= 5
+            if keep != sub[r][c]:
+                alpha[r][c] = max(alpha[r][c], 0.5) if keep else 0.0
+            elif not keep and votes < 3:
+                alpha[r][c] = 0.0  # faint cell with almost no subject around it
+    cells = [(r, c) for r in range(n) for c in range(n) if alpha[r][c] >= 0.5]
+    inside = sorted(gray[r][c] for r, c in cells) or [0, 255]
     lo, hi = inside[int(len(inside) * 0.30)], inside[int(len(inside) * 0.93)]
     span = max(1, hi - lo)
-    bg_l = max(1.0, 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2])
     out = []
     for r in range(n):
         row = []
         for c in range(n):
-            t = min(1.0, max(0.0, (gray[r][c] - lo) / span)) ** 1.0 * (len(stops) - 1)
+            # never darker than ramp[0] (stop 1) so the hoodie and hair still read on a dark page
+            t = 1 + min(1.0, max(0.0, (gray[r][c] - lo) / span)) * (len(stops) - 2)
             i = min(len(stops) - 2, int(t))
-            navy = mix(stops[i], stops[i + 1], t - i)
-            k = min(1.6, max(0.4, soft[r][c] / bg_l))  # neutral grey following the photo's luminance
-            grey = tuple(min(255.0, v * k) for v in bg)
-            row.append(mix(grey, navy, mask[r][c]))
+            row.append(mix(stops[i], stops[i + 1], t - i) + (alpha[r][c],))
         out.append(row)
     return out
 
@@ -365,11 +386,14 @@ def sec_hero(cv: Canvas, data) -> int:
     colors = portrait_colors(av)
     n = len(colors)
     cell, ax, ay = 240 / n, 14, 20
-    cv.raw(f'<rect class="t d0" x="{ax}" y="{ay}" width="240" height="240" rx="12" fill="{rgb_hex(av["bg"])}"/>')
     for r in range(n):
         for c in range(n):
-            cv.sq(ax + c * cell, ay + r * cell, cell - 1.2, rgb_hex(colors[r][c]), bucket(c / n * 0.5 + r / n * 0.2),
-                  rx=cell * 0.18)
+            *rgb, a = colors[r][c]
+            if a < 0.15:
+                continue
+            fo = "" if a >= 0.95 else f' fill-opacity="{a:.2f}"'
+            cv.sq(ax + c * cell, ay + r * cell, cell - 1.2, rgb_hex(rgb), bucket(c / n * 0.5 + r / n * 0.2),
+                  rx=cell * 0.18, extra=fo)
     nx, ny, ncell, rng = 300, 36, 16, random.Random(11)
     word = "GAWAD"
     total_w = len(word) * 6 * ncell
