@@ -4,7 +4,9 @@
 Run from the repo root:  python .github/scripts/squares.py
 Writes dist/<name>-dark.svg and dist/<name>-light.svg.
 
-Env: GH_USER (default Gawad-B), GITHUB_TOKEN (optional; placeholders are used without it).
+Env: GH_USER (default Gawad-B), GITHUB_TOKEN (optional; placeholders are used without it). The Actions
+token cannot see private work, so "commits" adds restrictedContributionsCount (private contributions the
+owner shows); with a PAT that count is 0 and the commit figure is exact.
 With GITHUB_TOKEN set, a failed fetch exits non-zero before anything is written, so CI keeps the
 previous images instead of publishing placeholder numbers as real ones.
 Only dependency beyond the stdlib: Pillow.
@@ -182,7 +184,7 @@ class Canvas:
 # ----------------------------------------------------------------------------- data
 GQL = """
 query($login:String!){ user(login:$login){
-  contributionsCollection{ totalCommitContributions totalPullRequestContributions totalIssueContributions
+  contributionsCollection{ totalCommitContributions restrictedContributionsCount totalPullRequestContributions totalIssueContributions
     contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount contributionLevel weekday } } } }
   repositories(ownerAffiliations:OWNER,isFork:false,first:100,orderBy:{field:STARGAZERS,direction:DESC}){
     totalCount nodes{ stargazerCount languages(first:10,orderBy:{field:SIZE,direction:DESC}){ edges{ size node{ name } } } } }
@@ -241,7 +243,7 @@ def fetch_data() -> dict:
             for e in repo["languages"]["edges"]:
                 langs[e["node"]["name"]] = langs.get(e["node"]["name"], 0) + e["size"]
         top = sorted(langs.items(), key=lambda kv: -kv[1])[:6]  # may be empty: drawn as "no data"
-        return {"commits": cc["totalCommitContributions"], "prs": cc["totalPullRequestContributions"],
+        return {"commits": cc["totalCommitContributions"] + (cc.get("restrictedContributionsCount") or 0), "prs": cc["totalPullRequestContributions"],
                 "issues": cc["totalIssueContributions"], "stars": stars,
                 "repos": u["repositories"]["totalCount"], "weeks": weeks, "langs": top, "live": True}
     except Exception as exc:  # network, auth, schema, GraphQL errors
@@ -267,10 +269,11 @@ def streaks(weeks) -> tuple[int, int]:
 
 
 AV = 48  # portrait grid size (AV x AV cells)
+BG_FALLBACK = (0x29, 0x29, 0x2b)  # the photo's studio grey, used when the avatar cannot be fetched
 
 
 def fetch_avatar():
-    """Return an AV x AV list of luminance values 0-255, or None."""
+    """Return {"gray": AV x AV luminance (sharpened), "soft": same, unsharpened, "bg": (r, g, b)}, or None."""
     try:
         from PIL import Image, ImageFilter
         req = urllib.request.Request(f"https://github.com/{USER}.png?size=400", headers={"User-Agent": "squares-readme"})
@@ -278,11 +281,18 @@ def fetch_avatar():
             img = Image.open(io.BytesIO(r.read())).convert("RGB")
         s = min(img.size)
         l, t = (img.width - s) // 2, (img.height - s) // 2
-        img = img.crop((l, t, l + s, t + s)).convert("L").resize((AV, AV), Image.LANCZOS)
+        small = img.crop((l, t, l + s, t + s)).resize((AV, AV), Image.LANCZOS)
+        # background grey: median of the top strip and side columns of the downscaled photo (the bottom is hoodie)
+        edge = [small.getpixel((c, r)) for r in range(AV) for c in range(AV) if r < 4 or c < 3 or c >= AV - 3]
+        bg = tuple(sorted(p[i] for p in edge)[len(edge) // 2] for i in range(3))
+        grey = small.convert("L")
         # sharpen after downscaling so thin dark features (glasses, brows) survive
-        img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=0))
-        px = img.tobytes()  # mode "L": one byte per pixel; avoids the deprecated getdata()
-        return [list(px[r * AV:(r + 1) * AV]) for r in range(AV)]
+        sharp = grey.filter(ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=0))
+
+        def rows(im):
+            px = im.tobytes()  # mode "L": one byte per pixel; avoids the deprecated getdata()
+            return [list(px[r * AV:(r + 1) * AV]) for r in range(AV)]
+        return {"gray": rows(sharp), "soft": rows(grey), "bg": bg}
     except Exception as exc:
         print(f"warning: avatar unavailable ({type(exc).__name__}), drawing a pixel pattern", file=sys.stderr)
         return None
@@ -297,48 +307,69 @@ def fallback_avatar():
             d = math.hypot(r - h, c - h)
             v = 0 if d > h else int(255 * (1 - d / h) * (0.5 + rng.random() / 2))
             g[r][c] = g[r][AV - 1 - c] = v
-    return g
+    bg = list(BG_FALLBACK)
+    soft = [[BG_FALLBACK[0]] * AV for _ in range(AV)]
+    return {"gray": g, "soft": soft, "bg": tuple(bg)}
 
 
 def bust_mask(x: float, y: float) -> float:
-    """Soft head-and-shoulders mask in unit coords (1 inside, fading to 0), to drop busy backgrounds."""
-    head = math.hypot((x - 0.535) / 0.235, (y - 0.37) / 0.34)
-    body = abs(x - 0.52) / (0.27 + max(0.0, y - 0.62) * 1.2) if y > 0.6 else 9.0
+    """Soft head-and-shoulders mask in unit coords (1 = subject, 0 = studio background)."""
+    head = math.hypot((x - 0.535) / 0.27, (y - 0.42) / 0.33)
+    # shoulders and hoodie: start under the chin and widen to the full frame width at the bottom
+    body = abs(x - 0.5) / (0.24 + max(0.0, y - 0.62) * 1.5) if y > 0.62 else 9.0
     d = min(head, body)
     return 1.0 if d < 0.9 else max(0.0, (1.1 - d) / 0.2)
 
 
-def portrait_levels(gray, light: bool):
-    """Map luminance to 0..1 "ink" per cell: masked to the bust and contrast-stretched inside it.
+def mix(a, b, t: float):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
 
-    Dark mode: bright = strong. Light mode: inverted, so dark features (hair, glasses, beard) are strong.
-    """
+
+def hex_rgb(h: str):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def portrait_colors(av):
+    """AV x AV list of (r, g, b) cells: navy-ramp subject over grey studio background, soft-edged."""
+    gray, soft, bg = av["gray"], av["soft"], av["bg"]
     n = len(gray)
-    ink = [[(255 - v if light else v) for v in row] for row in gray]
+    pal = PALETTE["dark"]  # the photo looks the same in both modes
+    stops = [hex_rgb(pal["empty"])] + [hex_rgb(c) for c in pal["ramp"]]
     mask = [[bust_mask((c + 0.5) / n, (r + 0.5) / n) for c in range(n)] for r in range(n)]
-    inside = sorted(ink[r][c] for r in range(n) for c in range(n) if mask[r][c] > 0.5) or [0, 255]
-    lo, hi = inside[int(len(inside) * 0.12)], inside[int(len(inside) * 0.97)]
+    inside = sorted(gray[r][c] for r in range(n) for c in range(n) if mask[r][c] > 0.5) or [0, 255]
+    lo, hi = inside[int(len(inside) * 0.30)], inside[int(len(inside) * 0.93)]
     span = max(1, hi - lo)
-    # dark mode: lift mid-tones so the shadowed side of the face still reads
-    gamma = 1.0 if light else 0.8
-    return [[min(1.0, max(0.0, (ink[r][c] - lo) / span)) ** gamma * mask[r][c] for c in range(n)] for r in range(n)]
+    bg_l = max(1.0, 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2])
+    out = []
+    for r in range(n):
+        row = []
+        for c in range(n):
+            t = min(1.0, max(0.0, (gray[r][c] - lo) / span)) ** 1.0 * (len(stops) - 1)
+            i = min(len(stops) - 2, int(t))
+            navy = mix(stops[i], stops[i + 1], t - i)
+            k = min(1.6, max(0.4, soft[r][c] / bg_l))  # neutral grey following the photo's luminance
+            grey = tuple(min(255.0, v * k) for v in bg)
+            row.append(mix(grey, navy, mask[r][c]))
+        out.append(row)
+    return out
+
+
+def rgb_hex(c) -> str:
+    return "#%02x%02x%02x" % tuple(int(round(min(255, max(0, v)))) for v in c)
 
 
 # ----------------------------------------------------------------------------- sections
 def sec_hero(cv: Canvas, data) -> int:
     p, ramp = cv.pal, cv.pal["ramp"]
-    light = p is PALETTE["light"]
-    levels = portrait_levels(data["avatar"] or fallback_avatar(), light)
-    n = len(levels)
-    floor = 0.08 if light else 0.2  # dark mode: drop the dim, noisy shadow cells
+    av = data["avatar"] or fallback_avatar()
+    colors = portrait_colors(av)
+    n = len(colors)
     cell, ax, ay = 240 / n, 14, 20
+    cv.raw(f'<rect class="t d0" x="{ax}" y="{ay}" width="240" height="240" rx="12" fill="{rgb_hex(av["bg"])}"/>')
     for r in range(n):
         for c in range(n):
-            t = levels[r][c]
-            if t > floor:
-                lvl = max(1, min(len(ramp), int(t * len(ramp) + 0.5)))
-                cv.sq(ax + c * cell, ay + r * cell, cell - 1.2, ramp[lvl - 1], bucket(c / n * 0.5 + r / n * 0.2),
-                      rx=cell * 0.18)
+            cv.sq(ax + c * cell, ay + r * cell, cell - 1.2, rgb_hex(colors[r][c]), bucket(c / n * 0.5 + r / n * 0.2),
+                  rx=cell * 0.18)
     nx, ny, ncell, rng = 300, 36, 16, random.Random(11)
     word = "GAWAD"
     total_w = len(word) * 6 * ncell

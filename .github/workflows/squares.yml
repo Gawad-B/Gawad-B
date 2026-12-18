@@ -31,7 +31,8 @@ jobs:
       - name: Generate squares
         run: python .github/scripts/squares.py
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # PROFILE_TOKEN is an optional PAT that lets private contributions and private repos count.
+          GITHUB_TOKEN: ${{ secrets.PROFILE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Push to squares branch
         uses: crazy-max/ghaction-github-pages@v4
